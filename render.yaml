@@ -1,0 +1,21 @@
+# Render-Blueprint: https://render.com/docs/blueprint-spec
+# Die Werte mit "sync: false" fragt Render beim Einrichten ab (sie landen nicht im Code).
+services:
+  - type: web
+    name: rezeptsammler
+    runtime: python
+    plan: free
+    buildCommand: pip install .
+    startCommand: uvicorn rezeptsammler.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DATABASE_URL
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: REZEPT_SPRACHE
+        value: Deutsch
