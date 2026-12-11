@@ -1,25 +1,24 @@
 import os
+import tempfile
 import time
 
 import pytest
 
-os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+# Eine Datenbankdatei mit normalem Verbindungs-Pool, wie im echten Betrieb (mehrere Threads)
+_DB_FILE = os.path.join(tempfile.mkdtemp(), "test.db")
+os.environ["DATABASE_URL"] = f"sqlite:///{_DB_FILE}"
 os.environ["APP_PASSWORD"] = "geheim"
 os.environ["ANTHROPIC_API_KEY"] = "test"
 
 from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy.pool import StaticPool  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
 
 from rezeptsammler import db, extractor, fetcher, main  # noqa: E402
-
-# Eine gemeinsame In-Memory-Datenbank für alle Threads
-db.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-db.SessionLocal.configure(bind=db.engine)
 
 
 @pytest.fixture()
 def client(monkeypatch):
+    main.executor.shutdown(wait=True)  # Hintergrund-Aufträge des vorherigen Tests abschliessen
+    main.executor = main.ThreadPoolExecutor(max_workers=2)
     db.Base.metadata.drop_all(db.engine)
     calls = {}
 
@@ -37,10 +36,27 @@ def client(monkeypatch):
         return extractor.ExtractedRecipe(
             title="Zitronenpasta", ingredients=["200 g Spaghetti", "1 Zitrone"],
             steps=["Pasta kochen.", "Mischen."], total_time="20 Min.", categories=["Hauptgerichte"],
+            diet="vegetarisch", servings_count=2, servings_estimated=True,
         )
+
+    def fake_classify(title, servings, ingredients, **_):
+        meat = any("speck" in i.lower() or "poulet" in i.lower() for i in ingredients)
+        return extractor.Classification(diet="fleisch" if meat else "vegetarisch", servings_count=4, servings_estimated=True)
+
+    def fake_claude(system, content, schema, **_):
+        calls["shopping_prompt"] = content
+        return {
+            "sections": [
+                {"name": "Milchprodukte & Eier", "items": ["100 g Parmesan"]},
+                {"name": "Gemüse & Früchte", "items": ["3 Zwiebeln"]},
+            ],
+            "pantry": ["Mehl: 650 g"],
+        }
 
     monkeypatch.setattr(fetcher, "fetch_source", fake_fetch)
     monkeypatch.setattr(extractor, "extract_recipe", fake_extract)
+    monkeypatch.setattr(extractor, "classify_recipe", fake_classify)
+    monkeypatch.setattr(extractor, "call_claude", fake_claude)
     with TestClient(main.app) as c:
         c.calls = calls
         yield c
@@ -145,3 +161,97 @@ def test_pages_served(client):
     assert "Rezepte" in client.get("/").text
     assert client.get("/teilen?url=x").status_code == 200
     assert client.get("/manifest.webmanifest").json()["share_target"]["action"] == "/teilen"
+
+
+def wait_for(fn, what):
+    for _ in range(60):
+        if fn():
+            return
+        time.sleep(0.05)
+    raise AssertionError(what)
+
+
+def test_import_saves_diet_and_servings(client):
+    login(client)
+    rid = client.post("/api/import", json={"url": "https://www.instagram.com/p/ABC/"}).json()["id"]
+    r = wait_ready(client, rid)
+    assert r["diet"] == "vegetarisch" and r["servings_count"] == 2 and r["servings_estimated"]
+    scaled = client.get(f"/api/recipes/{rid}/scaled?persons=4").json()
+    assert scaled["factor"] == 2 and scaled["ingredients"] == ["400 g Spaghetti", "2 Zitrone"]
+
+
+def test_manual_recipe_is_classified_in_background(client):
+    login(client)
+    rid = client.post("/api/recipes", json={"title": "Carbonara", "ingredients": ["100 g Speck"]}).json()["id"]
+    wait_for(lambda: client.get(f"/api/recipes/{rid}").json()["diet"] == "fleisch", "nicht eingeordnet")
+    r = client.get(f"/api/recipes/{rid}").json()
+    assert r["servings_count"] == 4
+    # Eigene Angaben haben Vorrang
+    r = client.put(f"/api/recipes/{rid}", json={"diet": "fisch", "servings_count": 3}).json()
+    assert r["diet"] == "fisch" and r["servings_count"] == 3 and not r["servings_estimated"]
+    r = client.put(f"/api/recipes/{rid}", json={"servings_count": 0}).json()
+    assert r["servings_count"] is None
+    assert client.put(f"/api/recipes/{rid}", json={"diet": "pescetarisch"}).status_code == 400
+
+
+def test_shopping_flow(client):
+    login(client)
+    pasta = client.post("/api/recipes", json={"title": "Pasta", "diet": "vegetarisch", "servings_count": 2,
+                                              "ingredients": ["# Teig", "200 g Mehl", "1 Zwiebel"]}).json()["id"]
+    cake = client.post("/api/recipes", json={"title": "Kuchen", "diet": "vegetarisch",
+                                             "ingredients": ["250 g Mehl"]}).json()["id"]
+
+    r = client.put(f"/api/recipes/{pasta}/plan", json={"status": "einkaufen"}).json()
+    assert r["plan_status"] == "einkaufen" and r["plan_persons"] == 4  # Standard: 4 Personen
+    client.put(f"/api/recipes/{cake}/plan", json={"status": "einkaufen", "factor": 2})
+    assert [x["title"] for x in client.get("/api/home").json()["shopping"]] == ["Pasta", "Kuchen"]
+
+    res = client.post("/api/shopping-list", json={"items": [{"recipe_id": pasta, "persons": 6}, {"recipe_id": cake}]})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert [sec["name"] for sec in data["sections"]] == ["Gemüse & Früchte", "Milchprodukte & Eier"]
+    assert data["pantry"] == ["Mehl: 650 g"]
+    assert [x["label"] for x in data["recipes"]] == ["6 P.", "×2"]
+    prompt = client.calls["shopping_prompt"]
+    assert "600 g Mehl" in prompt and "3 Zwiebel" in prompt and "500 g Mehl" in prompt and "# Teig" not in prompt
+    assert "Vorrat (immer zu Hause): Salz, Pfeffer, Olivenöl, Zucker, Mehl" in prompt
+    assert client.get(f"/api/recipes/{pasta}").json()["plan_persons"] == 6
+
+    assert client.post("/api/plan/bought", json={"recipe_ids": [pasta, cake]}).json() == {"updated": 2}
+    home = client.get("/api/home").json()
+    assert home["shopping"] == [] and len(home["ready"]) == 2
+
+    r = client.post(f"/api/recipes/{pasta}/cooked").json()
+    assert r["plan_status"] == "" and r["cook_count"] == 1 and r["last_cooked"]
+    r = client.delete(f"/api/recipes/{pasta}/cooked").json()
+    assert r["plan_status"] == "bereit" and r["cook_count"] == 0
+
+
+def test_home_suggestions_respect_veggie_days(client):
+    login(client)
+    veg = [client.post("/api/recipes", json={"title": f"Vegi {i}", "diet": "vegetarisch"}).json()["id"] for i in range(2)]
+    client.post("/api/recipes", json={"title": "Vegan", "diet": "vegan"})
+    for i in range(3):
+        client.post("/api/recipes", json={"title": f"Fleisch {i}", "diet": "fleisch"})
+    client.post("/api/recipes", json={"title": "Fisch", "diet": "fisch"})
+
+    for seed in range(5):
+        monday = client.get(f"/api/home?weekday=0&seed={seed}").json()
+        assert monday["veggie_day"] is True
+        assert len(monday["today"]) == 3
+        assert all(x["diet"] in ("vegan", "vegetarisch") for x in monday["today"])
+    friday = client.get("/api/home?weekday=4").json()
+    assert friday["veggie_day"] is False and len(friday["today"]) == 3
+    assert len(friday["new"]) == 7 and friday["never_cooked"] == []
+
+    client.post(f"/api/recipes/{veg[0]}/cooked")
+    assert veg[0] not in [x["id"] for x in client.get("/api/home").json()["new"] if x["cook_count"] == 0]
+    assert len(client.get("/api/recipes?veggie=true").json()) == 3
+
+
+def test_household_settings(client):
+    login(client)
+    h = client.get("/api/household").json()
+    assert h == {"default_persons": 4, "pantry": ["Salz", "Pfeffer", "Olivenöl", "Zucker", "Mehl"], "veggie_days": [0, 1]}
+    h = client.put("/api/household", json={"default_persons": 2, "pantry": ["Salz", " salz ", "", "Reis"], "veggie_days": [1, 0, 9]}).json()
+    assert h == {"default_persons": 2, "pantry": ["Salz", "Reis"], "veggie_days": [0, 1]}

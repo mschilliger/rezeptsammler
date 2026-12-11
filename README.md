@@ -8,6 +8,12 @@ Instagram teilen. **Claude** liest Zutaten und Zubereitungsschritte aus und schl
 - Rezepte auf Deutsch: Englische Rezepte werden übersetzt, amerikanische Masse (cups, oz, °F) zusätzlich metrisch angegeben.
 - Kategorien frei anlegen, umbenennen und löschen. Ein Rezept kann in mehreren Kategorien sein. Dazu kommen Favoriten und eine Suche nach Titel oder Zutat.
 - Kochmodus: Zutaten abhaken, Schritte antippen, Bildschirm anlassen.
+- **Personenzahl umrechnen:** Auf jeder Rezeptseite − / + tippen, die Mengen passen sich an. Fehlt die Angabe im Rezept, schätzt Claude sie.
+- **Einkaufsliste:** «Auf die Einkaufsliste» beim Rezept. Der **Einkaufszettel** fasst alle Zutaten zusammen, sortiert sie nach Abteilungen und lässt den Vorrat (Salz, Pfeffer, Olivenöl …) weg. Mit «Teilen» geht er per Nachricht, Notizen oder WhatsApp aufs iPhone.
+- **Eingekauft und gekocht:** Nach dem Einkauf wandern die Rezepte zu «Bereit zum Kochen», mit «Heute gekocht» verschwinden sie wieder. Die App merkt sich, wann ihr was gekocht habt.
+- **Startseite mit Vorschlägen:** «Vorschläge für heute», «Noch nie gekocht», «Lange nicht mehr gekocht» und «Neu gespeichert», damit gespeicherte Rezepte nicht in Vergessenheit geraten.
+- **Vegi-Tage:** Jedes Rezept ist als vegan, vegetarisch, Fisch oder Fleisch markiert. An den Vegi-Tagen (Standard: Montag und Dienstag) schlägt die Startseite nur vegetarische und vegane Rezepte vor.
+- Standard-Personenzahl, Vegi-Tage und Vorrat lassen sich in den Einstellungen ändern. Sie gelten für alle, die die App nutzen.
 - Alles lässt sich von Hand bearbeiten. Rezepte kannst du auch ganz ohne Link erfassen.
 - Läuft im Browser und lässt sich auf dem iPhone als App auf den Home-Bildschirm legen.
 
@@ -69,6 +75,12 @@ Renders eigene Gratis-Datenbank wird nach 30 Tagen gelöscht, deshalb nehmen wir
 Falls der Kurzbefehl nach längerer Pause mit einer Zeitüberschreitung abbricht, hat der Server noch
 geschlafen. Teile den Beitrag einfach nochmals.
 
+## Gemeinsam nutzen
+
+Alle, die das Passwort kennen, teilen dieselbe Sammlung, Einkaufsliste und Einstellungen. Für eine zweite Person:
+Adresse und `APP_PASSWORD` weitergeben, als App auf den Home-Bildschirm legen und denselben Kurzbefehl einrichten
+(Adresse und Schlüssel stehen in den Einstellungen).
+
 ## Lokal ausprobieren
 
 ```bash
@@ -118,8 +130,10 @@ pytest
 rezeptsammler/
   main.py        Web-Server (FastAPI): API, Anmeldung, Auslesen im Hintergrund
   fetcher.py     Instagram-Beiträge und Webseiten abrufen
-  extractor.py   Rezept mit Claude auslesen (strukturierte JSON-Antwort)
-  db.py          Datenbank (SQLAlchemy): Rezepte und Kategorien
+  extractor.py   Rezept mit Claude auslesen und einordnen (strukturierte JSON-Antwort)
+  scaling.py     Mengen auf eine andere Personenzahl umrechnen
+  shopping.py    Einkaufszettel mit Claude zusammenfassen und sortieren
+  db.py          Datenbank (SQLAlchemy): Rezepte, Kategorien, Einstellungen; ergänzt neue Spalten beim Start
   static/        Web-App (HTML, CSS, JavaScript, ohne Build-Schritt)
 tests/           Tests mit Beispielseiten und simuliertem Claude
 render.yaml      Konfiguration für Render

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 import anthropic
 
+from .db import DIETS
 from .fetcher import SourceContent
 
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
@@ -29,6 +30,9 @@ class ExtractedRecipe:
     steps: list[str] = field(default_factory=list)
     notes: str = ""
     categories: list[str] = field(default_factory=list)
+    diet: str = ""
+    servings_count: int | None = None
+    servings_estimated: bool = False
 
 
 RECIPE_SCHEMA = {
@@ -61,10 +65,24 @@ RECIPE_SCHEMA = {
             "items": {"type": "string"},
             "description": "Passende Kategorien, nur aus der vorgegebenen Liste.",
         },
+        "diet": {
+            "type": "string",
+            "enum": ["vegan", "vegetarisch", "fisch", "fleisch"],
+            "description": "vegan = keine tierischen Produkte; vegetarisch = ohne Fleisch und Fisch (Milch, Eier, Honig erlaubt); "
+            "fisch = mit Fisch oder Meeresfrüchten, ohne Fleisch; fleisch = mit Fleisch, Geflügel, Speck, Wurst, Gelatine "
+            "oder Fleischbrühe. Hinweise wie «optional Speck» zählen mit.",
+        },
+        "servings_count": {
+            "type": "integer",
+            "description": "Für wie viele Personen das Rezept mit den angegebenen Mengen reicht. Steht es nicht im Rezept, "
+            "schätze es anhand der Mengen (z. B. 500 g Pasta als Hauptgericht ≈ 4). 0, wenn das Rezept nicht nach Personen "
+            "gerechnet wird (Kuchen, Brot, Blech, Glas Sauce, Guetzli).",
+        },
+        "servings_estimated": {"type": "boolean", "description": "true, wenn servings_count geschätzt ist."},
     },
     "required": [
         "is_recipe", "title", "description", "servings", "total_time",
-        "ingredient_groups", "steps", "notes", "categories",
+        "ingredient_groups", "steps", "notes", "categories", "diet", "servings_count", "servings_estimated",
     ],
     "additionalProperties": False,
 }
@@ -83,7 +101,8 @@ def _system_prompt(language: str) -> str:
         "- Übernimm Mengen und Zutaten genau so, wie sie im Original stehen; erfinde nichts dazu.\n"
         "- Steht das Rezept nur im Bild (z. B. auf der ersten Folie eines Karussells), lies es aus dem Bild.\n"
         "- Lass Hashtags, Emojis als Aufzählungszeichen, Werbung und Aufrufe wie «Folge mir für mehr» weg.\n"
-        "- Jede Zutat ist ein eigener Eintrag, z. B. «200 g Spaghetti». Jeder Schritt ist ein eigener, vollständiger Satz oder Absatz ohne Nummer am Anfang.\n"
+        "- Jede Zutat ist ein eigener Eintrag mit der Menge vorne und in Ziffern, z. B. «200 g Spaghetti», «1 Zwiebel», «½ Zitrone» "
+        "(nicht «eine Zwiebel»). Jeder Schritt ist ein eigener, vollständiger Satz oder Absatz ohne Nummer am Anfang.\n"
         "- Fehlen Schritte im Original, leite keine eigenen ab, sondern lass die Liste leer und erwähne es in den Notizen.\n"
         f"- {lang_rule}"
     )
@@ -128,6 +147,46 @@ def to_ingredient_lines(groups: list[dict]) -> list[str]:
     return lines
 
 
+def call_claude(
+    system: str,
+    content: list[dict] | str,
+    schema: dict,
+    effort: str = "medium",
+    client: anthropic.Anthropic | None = None,
+) -> dict:
+    """Claude mit vorgegebenem JSON-Schema aufrufen und die Antwort als dict zurückgeben."""
+    client = client or anthropic.Anthropic()
+    try:
+        response = client.beta.messages.create(
+            model=MODEL,
+            max_tokens=16000,
+            system=system,
+            messages=[{"role": "user", "content": content}],
+            output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+            # Lehnt ein Sicherheitsfilter fälschlich ab, übernimmt automatisch ein Ersatzmodell.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+    except anthropic.AuthenticationError as e:
+        raise ExtractionError("Der Anthropic-API-Key fehlt oder ist ungültig (ANTHROPIC_API_KEY).") from e
+    except anthropic.RateLimitError as e:
+        raise ExtractionError("Claude ist gerade ausgelastet. Bitte später nochmals versuchen.") from e
+    except anthropic.APIStatusError as e:
+        raise ExtractionError(f"Claude hat mit Fehler {e.status_code} geantwortet. Bitte später nochmals versuchen.") from e
+    except anthropic.APIConnectionError as e:
+        raise ExtractionError("Claude war nicht erreichbar. Bitte später nochmals versuchen.") from e
+
+    if response.stop_reason == "refusal":
+        raise ExtractionError("Claude hat diese Anfrage abgelehnt.")
+    if response.stop_reason == "max_tokens":
+        raise ExtractionError("Der Inhalt war zu lang für Claude.")
+    text = next((b.text for b in response.content if b.type == "text"), "")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ExtractionError("Claude hat eine unlesbare Antwort geliefert. Bitte nochmals versuchen.") from e
+
+
 def extract_recipe(
     src: SourceContent,
     categories: list[str],
@@ -139,37 +198,12 @@ def extract_recipe(
     if not (src.text or src.recipe_jsonld or src.image or extra_text):
         raise ExtractionError("Es gibt keinen Text, aus dem ein Rezept gelesen werden könnte.")
 
-    client = client or anthropic.Anthropic()
-    try:
-        response = client.beta.messages.create(
-            model=MODEL,
-            max_tokens=16000,
-            system=_system_prompt(language),
-            messages=[{"role": "user", "content": _user_content(src, extra_text, categories)}],
-            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": RECIPE_SCHEMA}},
-            # Lehnt ein Sicherheitsfilter fälschlich ab, übernimmt automatisch ein Ersatzmodell.
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-        )
-    except anthropic.AuthenticationError as e:
-        raise ExtractionError("Der Anthropic-API-Key fehlt oder ist ungültig (ANTHROPIC_API_KEY).") from e
-    except anthropic.RateLimitError as e:
-        raise ExtractionError("Claude ist gerade ausgelastet. Bitte später «Erneut auslesen» tippen.") from e
-    except anthropic.APIStatusError as e:
-        raise ExtractionError(f"Claude hat mit Fehler {e.status_code} geantwortet. Bitte später erneut versuchen.") from e
-    except anthropic.APIConnectionError as e:
-        raise ExtractionError("Claude war nicht erreichbar. Bitte später erneut versuchen.") from e
-
-    if response.stop_reason == "refusal":
-        raise ExtractionError("Claude hat das Auslesen dieses Inhalts abgelehnt.")
-    if response.stop_reason == "max_tokens":
-        raise ExtractionError("Das Rezept war zu lang zum Auslesen.")
-
-    text = next((b.text for b in response.content if b.type == "text"), "")
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise ExtractionError("Claude hat eine unlesbare Antwort geliefert. Bitte erneut versuchen.") from e
+    data = call_claude(
+        system=_system_prompt(language),
+        content=_user_content(src, extra_text, categories),
+        schema=RECIPE_SCHEMA,
+        client=client,
+    )
 
     if not data.get("is_recipe"):
         raise ExtractionError("In diesem Beitrag wurde kein Rezept gefunden. Du kannst es von Hand ergänzen.")
@@ -184,6 +218,51 @@ def extract_recipe(
         steps=[s for s in (_strip_number(x) for x in data["steps"]) if s],
         notes=data["notes"].strip(),
         categories=[allowed[c.lower()] for c in data["categories"] if c.lower() in allowed],
+        diet=data["diet"] if data["diet"] in DIETS else "",
+        servings_count=data["servings_count"] if data["servings_count"] > 0 else None,
+        servings_estimated=bool(data["servings_estimated"]) and data["servings_count"] > 0,
+    )
+
+
+# --------------------------------------------------------------------------------------------
+# Bestehende Rezepte einordnen: Ernährung und Personenzahl nachtragen
+# --------------------------------------------------------------------------------------------
+CLASSIFY_SCHEMA = {
+    "type": "object",
+    "properties": {k: RECIPE_SCHEMA["properties"][k] for k in ("diet", "servings_count", "servings_estimated")},
+    "required": ["diet", "servings_count", "servings_estimated"],
+    "additionalProperties": False,
+}
+
+
+@dataclass
+class Classification:
+    diet: str
+    servings_count: int | None
+    servings_estimated: bool
+
+
+def classify_recipe(
+    title: str, servings: str, ingredients: list[str], client: anthropic.Anthropic | None = None
+) -> Classification:
+    """Ernährungsform und Personenzahl eines gespeicherten Rezepts bestimmen."""
+    text = (
+        f"Rezept: {title}\n"
+        f"Angabe zur Menge im Rezept: {servings or '(keine)'}\n"
+        "Zutaten:\n" + "\n".join(ingredients or ["(keine)"])
+    )
+    data = call_claude(
+        system="Du ordnest Kochrezepte ein: Ernährungsform und für wie viele Personen die Mengen reichen.",
+        content=text,
+        schema=CLASSIFY_SCHEMA,
+        effort="low",
+        client=client,
+    )
+    count = data["servings_count"] if data["servings_count"] > 0 else None
+    return Classification(
+        diet=data["diet"] if data["diet"] in DIETS else "",
+        servings_count=count,
+        servings_estimated=bool(data["servings_estimated"]) and count is not None,
     )
 
 
